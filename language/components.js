@@ -30,9 +30,20 @@ function matching(source, open, left = '{', right = '}') {
 	for (let i = open; i < source.length; i++) {
 		const char = source[i];
 
-		if (char === '"' || char === "'" || char === '`') { i = skipQuoted(source, i, char) - 1; continue; }
-		if (char === '/' && source[i + 1] === '/') { const end = source.indexOf('\n', i + 2); i = end < 0 ? source.length : end; continue; }
-		if (char === '/' && source[i + 1] === '*') { const end = source.indexOf('*/', i + 2); i = end < 0 ? source.length : end + 1; continue; }
+		if (char === '"' || char === "'" || char === '`') {
+			i = skipQuoted(source, i, char) - 1;
+			continue;
+		}
+		if (char === '/' && source[i + 1] === '/') {
+			const end = source.indexOf('\n', i + 2);
+			i = end < 0 ? source.length : end;
+			continue;
+		}
+		if (char === '/' && source[i + 1] === '*') {
+			const end = source.indexOf('*/', i + 2);
+			i = end < 0 ? source.length : end + 1;
+			continue;
+		}
 		if (char === left) depth++;
 		else if (char === right && --depth === 0) return i;
 	}
@@ -57,9 +68,20 @@ function splitProperties(source, open, close) {
 	for (let i = start; i < close; i++) {
 		const char = source[i];
 
-		if (char === '"' || char === "'" || char === '`') { i = skipQuoted(source, i, char) - 1; continue; }
-		if (char === '/' && source[i + 1] === '/') { const end = source.indexOf('\n', i + 2); i = end < 0 ? close : end; continue; }
-		if (char === '/' && source[i + 1] === '*') { const end = source.indexOf('*/', i + 2); i = end < 0 ? close : end + 1; continue; }
+		if (char === '"' || char === "'" || char === '`') {
+			i = skipQuoted(source, i, char) - 1;
+			continue;
+		}
+		if (char === '/' && source[i + 1] === '/') {
+			const end = source.indexOf('\n', i + 2);
+			i = end < 0 ? close : end;
+			continue;
+		}
+		if (char === '/' && source[i + 1] === '*') {
+			const end = source.indexOf('*/', i + 2);
+			i = end < 0 ? close : end + 1;
+			continue;
+		}
 		if ('([{'.includes(char)) stack.push(char);
 		else if (')]}'.includes(char)) stack.pop();
 		else if (char === ',' && stack.length === 0) {
@@ -90,9 +112,20 @@ function splitPropertyEntries(source, open, close) {
 	for (let i = start; i < close; i++) {
 		const char = source[i];
 
-		if (char === '"' || char === "'" || char === '`') { i = skipQuoted(source, i, char) - 1; continue; }
-		if (char === '/' && source[i + 1] === '/') { const end = source.indexOf('\n', i + 2); i = end < 0 ? close : end; continue; }
-		if (char === '/' && source[i + 1] === '*') { const end = source.indexOf('*/', i + 2); i = end < 0 ? close : end + 1; continue; }
+		if (char === '"' || char === "'" || char === '`') {
+			i = skipQuoted(source, i, char) - 1;
+			continue;
+		}
+		if (char === '/' && source[i + 1] === '/') {
+			const end = source.indexOf('\n', i + 2);
+			i = end < 0 ? close : end;
+			continue;
+		}
+		if (char === '/' && source[i + 1] === '*') {
+			const end = source.indexOf('*/', i + 2);
+			i = end < 0 ? close : end + 1;
+			continue;
+		}
 		if ('([{'.includes(char)) stack.push(char);
 		else if (')]}'.includes(char)) stack.pop();
 		else if (char === ',' && stack.length === 0) {
@@ -108,12 +141,6 @@ function splitPropertyEntries(source, open, close) {
 	return entries;
 }
 
-/**
- * Reads a statically named property key from a JavaScript object entry.
- *
- * @param {string} entry One top-level object property entry.
- * @returns {string | undefined} Identifier or quoted key; undefined for dynamic keys.
- */
 /**
  * Skips whitespace and leading JavaScript comments before an object member.
  *
@@ -147,6 +174,12 @@ function skipLeadingComments(entry) {
 	return index;
 }
 
+/**
+ * Reads a statically named property key from a JavaScript object entry.
+ *
+ * @param {string} entry One top-level object property entry.
+ * @returns {string | undefined} Identifier or quoted key; undefined for dynamic keys.
+ */
 function keyOf(entry) {
 	return keyInfo(entry)?.name;
 }
@@ -159,8 +192,8 @@ function keyOf(entry) {
  */
 function keyInfo(entry) {
 	const prefixLength = skipLeadingComments(entry);
-	const match = entry.slice(prefixLength).match(/^(?:async\s+)?(?:get\s+|set\s+)?(?:(?<identifier>[\w$]+)|(?<quote>["'])(?<quoted>.*?)\k<quote>)\s*(?=:|\()/s);
-	
+	const match = entry.slice(prefixLength).match(/^(?:async\s+)?(?:get\s+|set\s+)?(?:(?<identifier>[\w$]+)|(?<quote>["'])(?<quoted>.*?)\k<quote>)\s*(?=:|\(|$)/s);
+
 	if (!match) return undefined;
 
 	const raw = match.groups.identifier || match.groups.quoted;
@@ -203,14 +236,18 @@ function stateObjectRange(source, entry, entryStart = source.indexOf(entry)) {
 	if (arrow >= 0) {
 		const localOpen = entry.indexOf('{', arrow + 2);
 		objectOpen = localOpen < 0 ? -1 : entryStart + localOpen;
-
 	} else {
 		const returned = entry.match(/\breturn\s*\{/);
 		const localOpen = returned ? returned.index + returned[0].lastIndexOf('{') : -1;
 		const literalOpen = entry.match(/^\s*(?:[\w$]+|["'][^"']+["'])\s*:\s*\{/);
-		const localStateOpen = localOpen >= 0 ? localOpen : literalOpen ? literalOpen[0].lastIndexOf('{') : -1;
+		const localStateOpen = localOpen >= 0
+			? localOpen
+			: literalOpen
+				? literalOpen[0].lastIndexOf('{')
+				: -1;
 		objectOpen = localStateOpen < 0 ? -1 : entryStart + localStateOpen;
 	}
+
 	if (objectOpen < 0) return undefined;
 
 	const close = matching(source, objectOpen);
@@ -354,8 +391,16 @@ function stateMember(entry) {
  *   Member name, inferred display type, parameter text, and signature.
  */
 function methodInfo(entry, name, kind) {
+	const doc = entry.slice(0, skipLeadingComments(entry));
 	const declaration = entry.slice(skipLeadingComments(entry));
 	const params = declaration.match(/^[\s\S]*?\(([^)]*)\)/)?.[1]?.trim() || '';
+	const parameterNames = params.split(',').map(parameter => parameter.trim().replace(/^\.\.\./, '').split(/[?:=]/, 1)[0].trim()).filter(Boolean);
+	const parameterTypes = Object.fromEntries(parameterNames.map(parameter => {
+		const jsdoc = [...doc.matchAll(/@param\s+\{([^}]+)\}\s+(?:\.\.\.)?\[?(\w+)/g)]
+			.find(match => match[2] === parameter)?.[1];
+		const annotation = declaration.match(new RegExp(`(?:^|,|\\()\\s*(?:\\.\\.\\.)?${parameter.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}\\??\\s*:\\s*([\\w$.[\\]| ]+)`))?.[1]?.trim();
+		return [parameter, jsdoc || annotation || undefined];
+	}).filter(([, type]) => type));
 	const returned = returnedExpression(declaration);
 	const returnType = returned ? inferType(returned) : 'unknown';
 	const returnElement = returned ? arrayElement(returned) : undefined;
@@ -372,7 +417,7 @@ function methodInfo(entry, name, kind) {
 	}
 	
 	return {
-		name, kind, type, returnType, returnElement, returnExpression: returned, params,
+		name, kind, type, returnType, returnElement, returnExpression: returned, params, parameterTypes,
 		children: returnType === 'object' ? returnChildren : [],
 		shapeKnown: returnType === 'object',
 		signature: `${name}(${params}): ${type}`
@@ -627,4 +672,54 @@ function componentDefinitions(source) {
 	return definitions;
 }
 
-module.exports = { componentForTemplate, componentDeclarations, componentDefinitions, arrayItemForExpression, inferType };
+/**
+ * Finds simple identifier-valued state, computed, and methods options for the
+ * component whose template contains `offset`. This supports import-aware
+ * analysis without guessing from same-named declarations elsewhere.
+ *
+ * @param {string} source Host JavaScript or TypeScript source.
+ * @param {number} offset Template offset.
+ * @returns {Array<{
+ *   namespace: string,
+ *   localName: string,
+ *   componentStart: number,
+ *   componentEnd: number,
+ *   bindingStart: number,
+ *   bindingEnd: number
+ * }>} Imported option references and their source ranges.
+ */
+function componentOptionBindings(source, offset) {
+	const pattern = /\bcreateComponent\s*\(/g;
+	let match;
+	let selected;
+
+	while ((match = pattern.exec(source)) && match.index < offset) {
+		const callOpen = source.indexOf('(', match.index);
+		const objectOpen = source.indexOf('{', callOpen + 1);
+		if (objectOpen < 0 || objectOpen >= offset) continue;
+		const objectClose = matching(source, objectOpen);
+		if (objectClose > offset && (!selected || objectOpen > selected.open)) selected = { open: objectOpen, close: objectClose };
+	}
+
+	if (!selected) return [];
+	const bindings = [];
+	for (const option of splitPropertyEntries(source, selected.open, selected.close)) {
+		const key = keyInfo(option.text);
+		if (!key || !['state', 'computed', 'methods'].includes(key.name)) continue;
+		const colon = option.text.indexOf(':', key.start + key.name.length);
+		// A shorthand option such as `{ methods }` uses the property name as its
+		// value. Treat it like `{ methods: methods }` for import resolution.
+		const valueText = colon >= 0 ? option.text.slice(colon + 1) : '';
+		const value = colon >= 0 ? valueText.trim().replace(/,$/, '').trim() : key.name;
+		const identifier = value.match(/^([A-Za-z_$][\w$]*)$/);
+		if (identifier) {
+			const identifierStart = colon >= 0
+				? option.start + colon + 1 + valueText.indexOf(value)
+				: option.start + key.start;
+			bindings.push({ namespace: key.name, localName: identifier[1], componentStart: selected.open, componentEnd: selected.close, bindingStart: identifierStart, bindingEnd: identifierStart + identifier[1].length });
+		}
+	}
+	return bindings;
+}
+
+module.exports = { componentForTemplate, componentDeclarations, componentDefinitions, componentOptionBindings, arrayItemForExpression, inferType };
