@@ -47,6 +47,16 @@ test('reads component methods preceded by JSDoc comments', () => {
 	assert.deepEqual(members.map(member => [member.name, member.kind, member.params]), [
 		['save', 'method', 'event, message']
 	]);
+	assert.deepEqual(members[0].parameterTypes, { event: 'MouseEvent', message: 'string' });
+});
+
+test('reads TypeScript parameter annotations for template call checking', () => {
+	const source = `const View = createComponent({
+		methods: { save(event: MouseEvent, count: number) {} },
+		template: html\`<button @on="click=save:2"></button>\`,
+	});`;
+	const members = componentForTemplate(source, source.indexOf('save:') + 2);
+	assert.deepEqual(members[0].parameterTypes, { event: 'MouseEvent', count: 'number' });
 });
 
 test('collects root and nested state member definition offsets', () => {
