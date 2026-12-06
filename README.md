@@ -15,7 +15,7 @@ Udodi for Visual Studio Code brings a dedicated editing experience to Udodi temp
 - **Template support:** Syntax highlighting and CSS language features inside Udodi `html` and `css` tagged templates.
 - **IntelliSense:** Context-aware completions for directives, events, component members, nested properties, and `@for` variables.
 - **Code navigation:** Hover information, Go to Definition, Peek Definition, Rename, and Find All References for supported component symbols.
-- **Diagnostics:** Static checks for common template and component errors.
+- **Diagnostics:** Static checks for component key collisions, expression paths, boolean and array expectations, event handlers, typed method arguments, and directive-specific rules.
 - **Directive and loop awareness:** Support for Udodi directives, event modifiers, and `@for` item and index scopes.
 
 ## Supported languages
@@ -43,7 +43,7 @@ To install a local build, run `npm ci` and `npm run package`, then use **Install
 
 ## Compatibility and limitations
 
-Analysis is static and limited to same-file declarations the extension can read. It supports object-literal state (including nested objects), simple initializers, and array or return shapes it can infer. It does not resolve imported or cross-file symbols, dynamic expressions, or STDLIB helpers to their runtime implementations. Nested property *names* (for example only `name` in `user.name`) are not renamed as independent symbols; root members and `@for` variables are. Diagnostics are best-effort and do not replace Udodi runtime validation.
+Analysis is static. It supports inline component declarations and relative JavaScript or TypeScript imports of exported state factories, computed objects, and methods objects. Direct named imports, default imports, and named or star re-exports are followed to their source declarations. Imported shapes participate in completion, hover, definition, references, rename, and expression diagnostics across workspace files. Reference and rename cover Udodi component members rather than arbitrary project symbols, and scan up to 2,500 JavaScript and TypeScript files. Package aliases, TypeScript path mappings, CommonJS, and dynamic imports are not resolved. Diagnostics check known paths, callable values and arguments, event handlers, directive result types, and directive-specific rules using inferred, TypeScript, and JSDoc types. They remain best-effort and do not replace Udodi runtime validation.
 
 ## Documentation
 

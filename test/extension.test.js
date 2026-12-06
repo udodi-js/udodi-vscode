@@ -7,6 +7,7 @@ const vscode = require('vscode');
 suite('Udodi extension host', () => {
 	let extension;
 	const files = [];
+	const directories = [];
 
 	setup(async () => {
 		extension = vscode.extensions.getExtension('udodi-js.udodi');
@@ -18,6 +19,7 @@ suite('Udodi extension host', () => {
 		for (const file of files.splice(0)) {
 			await vscode.workspace.fs.delete(vscode.Uri.file(file), { useTrash: false }).then(() => {}, () => {});
 		}
+		for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true });
 	});
 
 	/**
@@ -208,6 +210,118 @@ suite('Udodi extension host', () => {
 		}
 	});
 
+	test('resolves imported state and methods across completion, definition, references, rename, and diagnostics', async function () {
+		this.timeout(15000);
+		const directory = path.join(os.tmpdir(), `udodi-import-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+		directories.push(directory);
+		await fs.mkdir(directory, { recursive: true });
+		const modulePath = path.join(directory, 'component-members.js');
+		const barrelPath = path.join(directory, 'component-state.js');
+		const componentPath = path.join(directory, 'view.js');
+		const moduleSource = `export function createState() {
+			return { user: { name: 'Ada' } };
+		}
+		export default {
+			/** @param {string} message */
+			save(event, message) {},
+		};`;
+		const barrelSource = `export { createState as makeState } from './component-members.js';`;
+		const componentSource = `import methods from './component-members.js';
+		import { makeState as stateFactory } from './component-state.js';
+		const View = createComponent({
+			state: stateFactory,
+			methods,
+			template: html\`<p @text="user.name"></p><button @on="click=save:23"></button>\`,
+		});`;
+		files.push(modulePath, barrelPath, componentPath);
+		await fs.writeFile(modulePath, moduleSource, 'utf8');
+		await fs.writeFile(barrelPath, barrelSource, 'utf8');
+		await fs.writeFile(componentPath, componentSource, 'utf8');
+		await vscode.workspace.openTextDocument(vscode.Uri.file(modulePath));
+		const document = await vscode.workspace.openTextDocument(vscode.Uri.file(componentPath));
+		await vscode.window.showTextDocument(document);
+
+		let items = [];
+		for (let attempt = 0; attempt < 30 && !items.some(item => item.label === 'name'); attempt++) {
+			items = await completionsAt(document, '@text="user.');
+			if (!items.some(item => item.label === 'name')) await new Promise(resolve => setTimeout(resolve, 100));
+		}
+		assert.ok(items.some(item => item.label === 'name'), 'expected nested properties from the imported state factory');
+
+		const methodItems = await completionsAt(document, '@on="click=sa');
+		assert.ok(methodItems.some(item => item.label === 'save'), 'expected methods from the imported methods object');
+
+		const sourceOffset = componentSource.indexOf('user.name') + 6;
+		let definition;
+		for (let attempt = 0; attempt < 30 && !definition; attempt++) {
+			const result = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', document.uri, document.positionAt(sourceOffset));
+			definition = Array.isArray(result) ? result[0] : result;
+			if (!definition) await new Promise(resolve => setTimeout(resolve, 100));
+		}
+		assert.ok(definition, 'expected Go to Definition for an imported nested property');
+		const definitionPath = definition.targetUri?.fsPath || definition.uri?.fsPath;
+		const normalizePath = value => process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+		assert.strictEqual(normalizePath(definitionPath), normalizePath(modulePath));
+		let diagnostics = [];
+		for (let attempt = 0; attempt < 30; attempt++) {
+			diagnostics = vscode.languages.getDiagnostics(document.uri);
+			if (diagnostics.some(item => item.code === 'argument-type-mismatch')) break;
+			await new Promise(resolve => setTimeout(resolve, 100));
+		}
+		assert.ok(diagnostics.some(item => item.code === 'argument-type-mismatch'), 'expected imported JSDoc parameter types to be checked');
+
+		const references = await vscode.commands.executeCommand('vscode.executeReferenceProvider', document.uri, document.positionAt(sourceOffset));
+		assert.ok(references.some(item => normalizePath(item.uri.fsPath) === normalizePath(modulePath)), 'expected Find All References to include the imported declaration');
+		assert.ok(references.some(item => normalizePath(item.uri.fsPath) === normalizePath(componentPath)), 'expected Find All References to include the template use');
+
+		const edit = await vscode.commands.executeCommand('vscode.executeDocumentRenameProvider', document.uri, document.positionAt(sourceOffset), 'fullName');
+		assert.ok(edit, 'expected an imported member rename edit');
+		assert.ok(edit.get(vscode.Uri.file(modulePath))?.some(item => item.newText === 'fullName'), 'expected rename to update the exported declaration');
+		assert.ok(edit.get(vscode.Uri.file(componentPath))?.some(item => item.newText === 'fullName'), 'expected rename to update the importing template');
+	});
+
+	test('hovers each dotted state path segment with its own range and type', async function () {
+		this.timeout(10000);
+		const source = `const View = createComponent({ state: { user: { name: 'Ada' } }, template: html\`<p @text="user.name"></p>\` });`;
+		const document = await openJavaScript(source);
+		const hoverText = hover => (hover?.contents || [])
+			.map(item => typeof item === 'string' ? item : item.value || '')
+			.join('\n');
+
+		for (const [name, expectedType] of [['user', 'object'], ['name', 'string']]) {
+			const offset = source.lastIndexOf('user.name') + (name === 'user' ? 1 : 6);
+			let hovers = [];
+			for (let attempt = 0; attempt < 30; attempt++) {
+				hovers = await vscode.commands.executeCommand('vscode.executeHoverProvider', document.uri, document.positionAt(offset));
+				if (hovers?.some(hover => hoverText(hover).includes(`${name}: ${expectedType}`))) break;
+				await new Promise(resolve => setTimeout(resolve, 100));
+			}
+			const hover = hovers?.find(item => hoverText(item).includes(`${name}: ${expectedType}`));
+			assert.ok(hover, `expected ${name} hover to report ${expectedType}; received ${JSON.stringify(hovers?.map(item => item.contents))}`);
+			assert.deepEqual(
+				[document.offsetAt(hover.range.start), document.offsetAt(hover.range.end)],
+				[source.lastIndexOf('user.name') + (name === 'user' ? 0 : 5), source.lastIndexOf('user.name') + (name === 'user' ? 4 : 9)]
+			);
+		}
+	});
+
+	test('renames a nested state property across its declaration and matching paths', async function () {
+		this.timeout(10000);
+		const source = `const View = createComponent({ state: { user: { name: 'Ada' }, other: { name: 'Lin' } }, template: html\`<p @text="user.name"></p><p @text="other.name"></p>\` });`;
+		const document = await openJavaScript(source);
+		const offset = source.indexOf('user.name') + 'user.'.length;
+		let edit;
+		for (let attempt = 0; attempt < 30; attempt++) {
+			edit = await vscode.commands.executeCommand('vscode.executeDocumentRenameProvider', document.uri, document.positionAt(offset + 1), 'label');
+			if (edit) break;
+			await new Promise(resolve => setTimeout(resolve, 100));
+		}
+		assert.ok(edit, 'expected a rename edit for the state member');
+		const edits = edit.get(document.uri);
+		assert.equal(edits.length, 2, 'rename should update the nested declaration and its matching template path');
+		assert.ok(edits.every(item => item.newText === 'label'));
+	});
+
 	test('provides CSS property completion and documentation hover in css templates', async function () {
 		this.timeout(10000);
 		const source = `const Card = createComponent({
@@ -253,5 +367,26 @@ suite('Udodi extension host', () => {
 		await new Promise(resolve => setTimeout(resolve, 300));
 		const validDiagnostics = vscode.languages.getDiagnostics(valid.uri);
 		assert.ok(!validDiagnostics.some(diagnostic => diagnostic.code === 'event-binding-equals'));
+	});
+
+	test('checks directive rules, path properties, and annotated function argument types', async function () {
+		this.timeout(10000);
+		const source = `const View = createComponent({
+			state: { count: 0, user: { name: 'Ada' } },
+			methods: { /** @param {MouseEvent} event @param {string} message */ save(event, message) {} },
+			template: html\`<input @bind="save"><p @if="count"></p><p @text="user.missing"></p><button @on="notAnEvent.unknown=save:23"></button>\`,
+		});`;
+		const document = await openJavaScript(source);
+		let diagnostics = [];
+		for (let attempt = 0; attempt < 30; attempt++) {
+			diagnostics = vscode.languages.getDiagnostics(document.uri);
+			const codes = new Set(diagnostics.map(item => item.code));
+			if (codes.has('argument-type-mismatch') && codes.has('unknown-event')) break;
+			await new Promise(resolve => setTimeout(resolve, 100));
+		}
+		const codes = new Set(diagnostics.map(item => item.code));
+		for (const code of ['readonly-bind-target', 'expression-type-mismatch', 'unknown-property', 'unknown-event', 'unknown-event-modifier', 'argument-type-mismatch']) {
+			assert.ok(codes.has(code), `expected ${code}; received ${[...codes].join(', ')}`);
+		}
 	});
 });

@@ -60,6 +60,7 @@ function resolvePath(path, members, sourceStart, report) {
 		report({ code: 'unknown-reference', severity: 'warning', start: sourceStart, end: sourceStart + segments[0].length, message: `Unknown Udodi reference "${segments[0]}".` });
 		return undefined;
 	}
+	if (stdlib.includes(symbol)) return { type: 'function', symbol, callable: true, returnType: symbol.returnType };
 	if (symbol.kind === 'method' && symbol.returnType) {
 		symbol = { ...symbol, type: symbol.returnType };
 	}
@@ -118,7 +119,7 @@ function inferExpression(text, members, sourceStart, report, options = {}) {
 			let call = inferCall(step.text, members, offset + step.start, report, false);
 			if (!call) {
 				const resolved = resolvePath(step.text, members, offset + step.start, report);
-				call = resolved ? { ...resolved, returnType: resolved.type } : undefined;
+				call = resolved ? { ...resolved, returnType: resolved.returnType || resolved.type } : undefined;
 			}
 			if (call && !call.callable) report({ code: 'non-callable-pipeline', severity: 'error', start: offset + step.start, end: offset + step.start + step.text.length, message: `Pipeline step "${step.text}" must be a function.` });
 			result = call ? { type: call.returnType || 'unknown', symbol: call.symbol, callable: false } : result;
@@ -138,6 +139,11 @@ function inferExpression(text, members, sourceStart, report, options = {}) {
 	const call = inferCall(source, members, offset, report, options.eventInjected === true);
 	if (call) return { type: call.returnType || 'unknown', symbol: call.symbol, callable: false };
 	if (/^[\w$]+(?:\.[\w$]+)*$/.test(source)) return resolvePath(source, members, offset, report);
+	if (source.includes(':') && splitTopLevel(source, ':').length < 2) {
+		report({ code: 'invalid-expression', severity: 'error', start: offset, end: offset + source.length, message: 'Function calls require a function name and at least one argument.' });
+	} else {
+		report({ code: 'invalid-expression', severity: 'error', start: offset, end: offset + source.length, message: `"${source}" is not a valid Udodi expression.` });
+	}
 	return { type: 'unknown', callable: false };
 }
 
@@ -160,7 +166,7 @@ function inferCall(text, members, sourceStart, report, eventInjected) {
 	const symbol = callee.text.includes('.') ? undefined : findSymbol(rootName, members);
 	const calleeStart = sourceStart + callee.start;
 	const resolvedCallee = callee.text.includes('.') ? resolvePath(callee.text, members, calleeStart, report) : undefined;
-	let callable = Boolean((symbol && (symbol.kind === 'method' || symbol.type === 'function')) || resolvedCallee?.callable);
+	let callable = Boolean((symbol && (symbol.kind === 'method' || symbol.type === 'function' || stdlib.includes(symbol))) || resolvedCallee?.callable);
 	if (!symbol) {
 		if (!resolvedCallee) report({ code: 'unknown-function', severity: 'warning', start: calleeStart, end: calleeStart + callee.text.length, message: `Unknown Udodi function "${callee.text}".` });
 		else if (!callable) report({ code: 'non-callable', severity: 'error', start: calleeStart, end: calleeStart + callee.text.length, message: `"${callee.text}" is a ${resolvedCallee.type}, not a function.` });
@@ -168,7 +174,7 @@ function inferCall(text, members, sourceStart, report, eventInjected) {
 		report({ code: 'non-callable', severity: 'error', start: calleeStart, end: calleeStart + callee.text.length, message: `"${callee.text}" is a ${symbol.type || 'value'}, not a function.` });
 	}
 	const args = parts.slice(1);
-	for (const arg of args) inferExpression(arg.text, members, sourceStart + arg.start, report);
+	const inferredArgs = args.map(arg => inferExpression(arg.text, members, sourceStart + arg.start, report));
 	if (callable && symbol.params !== undefined) {
 		const params = symbol.params.split(',').map(param => param.trim()).filter(Boolean);
 		const injected = eventInjected && symbol.kind === 'method' ? 1 : 0;
@@ -176,6 +182,21 @@ function inferCall(text, members, sourceStart, report, eventInjected) {
 		const max = params.some(param => param.startsWith('...')) ? Infinity : params.length - injected;
 		if (args.length < Math.max(0, min) || args.length > Math.max(0, max)) {
 			report({ code: 'argument-count', severity: 'warning', start: calleeStart, end: calleeStart + callee.text.length, message: `"${callee.text}" expects ${Math.max(0, min)}${max === min ? '' : `–${max === Infinity ? 'many' : Math.max(0, max)}`} explicit argument(s); received ${args.length}.` });
+		}
+		for (let i = 0; i < args.length; i++) {
+			const parameter = params[i + injected]?.replace(/^\.\.\./, '').split(/[?=]/, 1)[0].trim();
+			const expected = symbol.parameterTypes?.[parameter];
+			const actual = inferredArgs[i]?.type;
+			if (!expected || !actual || actual === 'unknown') continue;
+			const allowed = expected.split('|').map(type => type.trim().replace(/^['"]|['"]$/g, '').toLowerCase());
+			const normalizedActual = actual.toLowerCase();
+			if (!allowed.includes(normalizedActual) && !(normalizedActual === 'null' && allowed.includes('undefined'))) {
+				report({
+					code: 'argument-type-mismatch', severity: 'error',
+					start: sourceStart + args[i].start, end: sourceStart + args[i].start + args[i].text.length,
+					message: `Argument ${i + 1} for "${callee.text}" must be ${expected}; found ${actual}.`
+				});
+			}
 		}
 	}
 	return { symbol: symbol || resolvedCallee?.symbol, callable, returnType: symbol?.returnType || resolvedCallee?.returnType || (symbol?.kind === 'method' ? 'unknown' : symbol?.type) };
@@ -187,7 +208,7 @@ function inferCall(text, members, sourceStart, report, eventInjected) {
  * @param {string} expression Udodi expression source.
  * @param {Array<object>} members Visible symbols.
  * @param {number} sourceStart Absolute expression offset.
- * @param {string | undefined} expectedType Optional expected result type.
+ * @param {string | string[] | undefined} expectedType Optional expected result type or allowed result types.
  * @param {boolean} eventInjected True when checking an `@on` handler.
  * @returns {Array<{code: string, severity: string, start: number, end: number, message: string}>} Diagnostics.
  */
@@ -195,10 +216,42 @@ function checkExpression(expression, members, sourceStart, expectedType, eventIn
 	const diagnostics = [];
 	const report = diagnostic => diagnostics.push(diagnostic);
 	const result = inferExpression(expression, members, sourceStart, report, { eventInjected });
-	if (expectedType && result && result.type !== 'unknown' && result.type !== expectedType) {
+	const expectedTypes = Array.isArray(expectedType) ? expectedType : expectedType ? [expectedType] : [];
+	if (expectedTypes.length && result && result.type !== 'unknown' && !expectedTypes.includes(result.type)) {
 		diagnostics.push({
 			code: 'expression-type-mismatch', severity: 'error', start: sourceStart, end: sourceStart + expression.length,
-			message: `Expected an expression of type ${expectedType}; found ${result.type}.`
+			message: `Expected ${expectedTypes.join(' or ')}; found ${result.type}.`
+		});
+	}
+	return diagnostics;
+}
+
+/**
+ * Checks directives whose grammar requires a component path rather than a general expression.
+ *
+ * @param {string} expression Udodi expression source.
+ * @param {Array<object>} members Visible symbols.
+ * @param {number} sourceStart Absolute expression offset.
+ * @param {'bind' | 'key'} rule Directive-specific path rule.
+ * @returns {Array<object>} Path diagnostics.
+ */
+function checkPathExpression(expression, members, sourceStart, rule) {
+	const diagnostics = [];
+	const text = expression.trim();
+	const start = sourceStart + Math.max(0, expression.indexOf(text));
+	const report = diagnostic => diagnostics.push(diagnostic);
+	if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(text)) {
+		diagnostics.push({
+			code: `invalid-${rule}-expression`, severity: 'error', start, end: start + text.length,
+			message: rule === 'bind' ? '@bind requires a writable component path.' : '@key requires a component path expression.'
+		});
+		return diagnostics;
+	}
+	const result = resolvePath(text, members, start, report);
+	if (rule === 'bind' && result && !['state', 'loop-item'].includes(result.symbol?.kind)) {
+		diagnostics.push({
+			code: 'readonly-bind-target', severity: 'error', start, end: start + text.length,
+			message: `@bind requires writable state; "${text}" is not a state value.`
 		});
 	}
 	return diagnostics;
@@ -210,9 +263,10 @@ function checkExpression(expression, members, sourceStart, expectedType, eventIn
  * @param {string} expression Event handler expression.
  * @param {Array<object>} members Visible symbols.
  * @param {number} sourceStart Absolute expression offset.
+ * @param {boolean} [eventInjected=true] Whether the directive supplies the first function argument.
  * @returns {Array<object>} Handler diagnostics.
  */
-function checkEventHandler(expression, members, sourceStart) {
+function checkEventHandler(expression, members, sourceStart, eventInjected = true) {
 	const diagnostics = [];
 	const report = diagnostic => diagnostics.push(diagnostic);
 	const text = expression.trim();
@@ -220,11 +274,11 @@ function checkEventHandler(expression, members, sourceStart) {
 	if (!text) return diagnostics;
 	
 	if (splitTopLevel(text, '|').length > 1) {
-		inferExpression(text, members, sourceStart, report, { eventInjected: true });
+		inferExpression(text, members, sourceStart, report, { eventInjected });
 		return diagnostics;
 	}
 
-	const call = inferCall(text, members, sourceStart, report, true);
+	const call = inferCall(text, members, sourceStart, report, eventInjected);
 	if (call) {
 		if (!call.callable) report({ code: 'non-callable-handler', severity: 'error', start: sourceStart, end: sourceStart + text.length, message: `Event handler "${text}" must call a function.` });
 		return diagnostics;
@@ -236,4 +290,4 @@ function checkEventHandler(expression, members, sourceStart) {
 	return diagnostics;
 }
 
-module.exports = { checkExpression, checkEventHandler };
+module.exports = { checkExpression, checkEventHandler, checkPathExpression };

@@ -1,12 +1,16 @@
 const { createConnection, ProposedFeatures, TextDocuments, CompletionItemKind, DiagnosticSeverity, MarkupKind } = require('vscode-languageserver/node');
 const { TextDocument } = require('vscode-languageserver-textdocument');
+const fs = require('node:fs');
+const path = require('node:path');
+const { fileURLToPath, pathToFileURL } = require('node:url');
 const { getCSSLanguageService } = require('vscode-css-languageservice');
 const directives = require('../language/directives');
 const { events, modifiers } = require('../language/events');
 const { HOST_LANGUAGES, findTemplates, cursorContext, forScopesAt, parseForAttribute, cssTemplateContext } = require('../language/context');
 const stdlib = require('../language/stdlib');
 const { componentForTemplate, componentDeclarations, componentDefinitions, arrayItemForExpression } = require('../language/components');
-const { checkExpression, checkEventHandler } = require('../language/type-checker');
+const { importedComponentOptions } = require('../language/project');
+const { checkExpression, checkEventHandler, checkPathExpression } = require('../language/type-checker');
 
 const EXPRESSION_DIRECTIVES = new Set(['@text', '@if', '@elseif', '@show', '@key', '@class', '@style', '@attr']);
 const HOVER_EXPRESSION_DIRECTIVES = new Set([...EXPRESSION_DIRECTIVES, '@bind', '@submit', '@validate']);
@@ -64,8 +68,12 @@ function nestedMember(members, path) {
  * @param {number} offset Cursor offset.
  * @returns {Array<object>} Component and active loop-scope members.
  */
-function membersAt(source, offset) {
+function membersAt(source, offset, uri) {
 	const members = componentForTemplate(source, offset) || [];
+	if (uri) {
+		const imported = importedComponentOptions(source, uri, offset, targetUri => documents.get(targetUri)?.getText());
+		for (const option of imported) members.push(...option.members);
+	}
 	for (const loop of forScopesAt(source, offset)) {
 		const element = arrayItemForExpression(members, loop.expression) || { type: 'unknown', children: [] };
 		
@@ -104,12 +112,12 @@ function completeForSource(document, context, position, offset) {
 	
 	const token = trailingSpace ? '' : tokens.at(-1)[0];
 	if (/[:|=>]/.test(token)) {
-		return completeExpression(document, token, offset - token.length, position, membersAt(document.getText(), offset));
+		return completeExpression(document, token, offset - token.length, position, membersAt(document.getText(), offset, document.uri));
 	}
 	
 	const dot = token.lastIndexOf('.');
 	let prefix = token;
-	let candidates = membersAt(document.getText(), offset);
+	let candidates = membersAt(document.getText(), offset, document.uri);
 
 	if (dot >= 0) {
 		const parentPath = token.slice(0, dot).split('.');
@@ -288,6 +296,48 @@ function splitDirectiveExpressions(value) {
 	return expressions;
 }
 
+/**
+ * Finds the opening HTML tag that contains an attribute offset.
+ *
+ * @param {string} templateBody HTML template body.
+ * @param {number} offset Offset of an attribute within the body.
+ * @returns {{name: string, text: string} | undefined} Containing tag metadata.
+ */
+function openingTagAt(templateBody, offset) {
+	const open = templateBody.lastIndexOf('<', offset);
+	const close = templateBody.lastIndexOf('>', offset);
+	if (open < 0 || close > open) return undefined;
+	const text = templateBody.slice(open, templateBody.indexOf('>', open) + 1);
+	const name = text.match(/^<\s*([\w:-]+)/)?.[1]?.toLowerCase();
+	return name ? { name, text } : undefined;
+}
+
+/**
+ * Checks whether a preceding element is nested inside a form registered with @form.
+ *
+ * @param {string} templateBody HTML template body.
+ * @param {number} offset Offset of the element attribute.
+ * @returns {boolean} Whether an enclosing form has @form.
+ */
+function insideRegisteredForm(templateBody, offset) {
+	const stack = [];
+	const voidTags = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+	const tags = /<!--[\s\S]*?-->|<\/?[\w:-]+\b[^>]*>/g;
+	let match;
+	while ((match = tags.exec(templateBody)) && match.index <= offset) {
+		if (match[0].startsWith('<!--')) continue;
+		const closing = match[0].match(/^<\s*\/\s*([\w:-]+)/);
+		if (closing) {
+			const name = closing[1].toLowerCase();
+			for (let i = stack.length - 1; i >= 0; i--) if (stack[i].name === name) { stack.length = i; break; }
+			continue;
+		}
+		const name = match[0].match(/^<\s*([\w:-]+)/)?.[1]?.toLowerCase();
+		if (name && !voidTags.has(name) && !/\/\s*>$/.test(match[0])) stack.push({ name, text: match[0] });
+	}
+	return stack.some(item => item.name === 'form' && /@form\s*=/.test(item.text));
+}
+
 const EVENT_DESCRIPTIONS = {
 	click: 'Fires when the user activates the element.',
 	dblclick: 'Fires when the user double-clicks the element.',
@@ -329,6 +379,7 @@ const cssLanguageService = getCSSLanguageService();
 
 cssLanguageService.configure({ validate: false });
 let config = { diagnostics: true };
+let workspacePaths = [];
 
 
 /**
@@ -337,7 +388,12 @@ let config = { diagnostics: true };
  *
  * @returns {import('vscode-languageserver/node').InitializeResult} LSP capabilities.
  */
-function initializeServer() {
+function initializeServer(params) {
+	workspacePaths = (params.workspaceFolders || [])
+		.map(folder => folder.uri)
+		.filter(uri => uri?.startsWith('file:'))
+		.map(uri => fileURLToPath(uri));
+	if (!workspacePaths.length && params.rootUri?.startsWith('file:')) workspacePaths = [fileURLToPath(params.rootUri)];
 	return {
 		capabilities: {
 			textDocumentSync: { openClose: true, change: 1 },
@@ -421,6 +477,34 @@ function pathSegmentAt(value, relativeOffset) {
 	}
 
 	return undefined;
+}
+
+/**
+ * Finds dotted identifiers while skipping quoted string contents.
+ *
+ * @param {string} value Attribute expression source.
+ * @returns {Array<{text: string, index: number}>} Identifier paths and offsets.
+ */
+function identifierPaths(value) {
+	const paths = [];
+	for (let i = 0; i < value.length;) {
+		const char = value[i];
+		if (char === '"' || char === "'") {
+			const quote = char;
+			i++;
+			while (i < value.length) {
+				if (value[i] === '\\') { i += 2; continue; }
+				if (value[i++] === quote) break;
+			}
+			continue;
+		}
+		const match = value.slice(i).match(/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*/);
+		if (match) {
+			paths.push({ text: match[0], index: i });
+			i += match[0].length;
+		} else i++;
+	}
+	return paths;
 }
 
 /**
@@ -529,7 +613,7 @@ function completion(document, position) {
 
 		if (equals >= 0) {
 			const expressionOffset = context.value.lastIndexOf('=') + 1;
-			const members = membersAt(document.getText(), offset);
+			const members = membersAt(document.getText(), offset, document.uri);
 
 			if (/[:|=>.]/.test(handler)) {
 				return completeExpression(document, handler, context.valueStart + expressionOffset, position, members);
@@ -549,7 +633,7 @@ function completion(document, position) {
 	}
 
 	if (context.kind === 'value' && EXPRESSION_DIRECTIVES.has(context.directive)) {
-		return completeExpression(document, context.value, context.valueStart, position, membersAt(document.getText(), offset));
+		return completeExpression(document, context.value, context.valueStart, position, membersAt(document.getText(), offset, document.uri));
 	}
 
 	return { isIncomplete: false, items: [] };
@@ -656,7 +740,7 @@ function hover(document, position) {
 	}
 
 	if ((context.kind === 'value' && ['@on', '@for'].includes(context.directive)) || (context.kind === 'value' && HOVER_EXPRESSION_DIRECTIVES.has(context.directive))) {
-		const members = membersAt(text, offset);
+		const members = membersAt(text, offset, document.uri);
 		const { value: fullValue, start: valueStart } = fullAttributeValue(text, context);
 		const relativeOffset = offset - valueStart;
 		const segment = pathSegmentAt(fullValue, relativeOffset);
@@ -731,20 +815,20 @@ function hover(document, position) {
  * @param {number} [contextEnd] Optional wider target context end.
  * @returns {import('vscode-languageserver/node').LocationLink}
  */
-function locationLink(document, originStart, originEnd, targetStart, targetEnd, contextStart = targetStart, contextEnd = targetEnd) {
+function locationLink(document, originStart, originEnd, targetStart, targetEnd, contextStart = targetStart, contextEnd = targetEnd, targetDocument = document) {
 	return {
 		originSelectionRange: {
 			start: document.positionAt(originStart),
 			end: document.positionAt(originEnd)
 		},
-		targetUri: document.uri,
+		targetUri: targetDocument.uri,
 		targetRange: {
-			start: document.positionAt(contextStart),
-			end: document.positionAt(contextEnd)
+			start: targetDocument.positionAt(contextStart),
+			end: targetDocument.positionAt(contextEnd)
 		},
 		targetSelectionRange: {
-			start: document.positionAt(targetStart),
-			end: document.positionAt(targetEnd)
+			start: targetDocument.positionAt(targetStart),
+			end: targetDocument.positionAt(targetEnd)
 		}
 	};
 }
@@ -827,7 +911,16 @@ function definition(document, position) {
 		.filter(item => item.path.join('.') === targetPath.join('.') && offset > item.componentStart && offset < item.componentEnd)
 		.sort((left, right) => right.componentStart - left.componentStart)[0];
 
-	if (!target) return null;
+	if (!target) {
+		const importedTarget = importedComponentOptions(source, document.uri, offset, targetUri => documents.get(targetUri)?.getText())
+			.flatMap(option => option.definitions.map(item => ({ ...item, option })))
+			.find(item => item.path.join('.') === targetPath.join('.') && offset > item.option.componentStart && offset < item.option.componentEnd);
+		if (!importedTarget) return null;
+		const externalDocument = documents.get(importedTarget.option.uri) || TextDocument.create(importedTarget.option.uri, 'javascript', 0, importedTarget.option.source);
+		const contextStart = importedTarget.entryStart ?? importedTarget.start;
+		const contextEnd = importedTarget.entryEnd ?? importedTarget.end;
+		return locationLink(document, originStart, originEnd, importedTarget.start, importedTarget.end, contextStart, contextEnd, externalDocument);
+	}
 
 	// Peek shows the full property entry (multi-line object/method body when present).
 	// targetSelectionRange stays on the identifier; targetRange spans the whole entry.
@@ -839,8 +932,7 @@ function definition(document, position) {
 
 /**
  * Resolves the rename target for a symbol under the cursor.
- * Supports root-level component members (state/computed/methods) and @for loop variables.
- * Nested property segments (the `name` in `user.name`) are not renamable as a unit.
+ * Supports component members, nested state properties, and @for loop variables.
  *
  * @param {TextDocument} document Open document.
  * @param {import('vscode-languageserver/node').Position} position Cursor position.
@@ -853,9 +945,9 @@ function renameTarget(document, position) {
 	const defs = componentDefinitions(source);
 
 	// Declaration site inside createComponent({ state/computed/methods }).
-	// Only root-level members (path length 1) so template root references stay in sync.
+	// Component declarations include nested state property keys.
 	for (const def of defs) {
-		if (offset >= def.start && offset <= def.end && def.path.length === 1) {
+		if (offset >= def.start && offset <= def.end) {
 			return {
 				range: { start: document.positionAt(def.start), end: document.positionAt(def.end) },
 				path: def.path,
@@ -866,8 +958,28 @@ function renameTarget(document, position) {
 			};
 		}
 	}
-
-	if (context?.kind !== 'value') return null;
+	if (context?.kind !== 'value') {
+		const wordStart = source.slice(0, offset).search(/[A-Za-z_$][\w$]*$/);
+		const word = wordStart >= 0 ? source.slice(wordStart, offset + (source.slice(offset).match(/^[\w$]*/)?.[0].length || 0)) : '';
+		if (!word) return null;
+		for (const candidate of allProjectDocuments()) {
+			if (candidate.uri === document.uri) continue;
+			for (const template of findTemplates(candidate.getText()).filter(item => item.tag === 'html')) {
+				for (const option of importedComponentOptions(candidate.getText(), candidate.uri, template.start, uri => documents.get(uri)?.getText())) {
+					if (option.uri !== document.uri) continue;
+					const def = option.definitions.find(item => offset >= item.start && offset <= item.end);
+					if (!def) continue;
+					return {
+						range: { start: document.positionAt(def.start), end: document.positionAt(def.end) },
+						path: def.path, componentStart: option.componentStart, componentEnd: option.componentEnd,
+						name: def.name, isLoop: false,
+						importedIdentity: { uri: option.uri, importedName: option.importedName, namespace: option.namespace }
+					};
+				}
+			}
+		}
+		return null;
+	}
 
 	const { value, start: valueStart } = fullAttributeValue(source, context);
 	const relativeOffset = offset - valueStart;
@@ -889,7 +1001,8 @@ function renameTarget(document, position) {
 					componentEnd: source.length,
 					name: declaration.item,
 					isLoop: true,
-					loopKind: 'item'
+					loopKind: 'item',
+					declarationStart: valueStart + itemToken.index
 				};
 			}
 
@@ -902,7 +1015,8 @@ function renameTarget(document, position) {
 					componentEnd: source.length,
 					name: declaration.index,
 					isLoop: true,
-					loopKind: 'index'
+					loopKind: 'index',
+					declarationStart: valueStart + indexToken.index
 				};
 			}
 		}
@@ -915,9 +1029,9 @@ function renameTarget(document, position) {
 	}
 
 	const segment = pathSegmentAt(value, relativeOffset);
-	if (!segment || segment.segmentIndex !== 0) return null;
+	if (!segment) return null;
 
-	const name = segment.path[0];
+	const name = segment.path[segment.segmentIndex];
 	const range = {
 		start: document.positionAt(valueStart + segment.segmentStart),
 		end: document.positionAt(valueStart + segment.segmentEnd)
@@ -925,8 +1039,8 @@ function renameTarget(document, position) {
 
 	// Active @for loop variable at this position.
 	const activeLoops = forScopesAt(source, offset);
-	const loop = [...activeLoops].reverse().find(item => item.item === name || item.index === name);
-	if (loop) {
+	const loop = [...activeLoops].reverse().find(item => item.item === segment.path[0] || item.index === segment.path[0]);
+	if (loop && segment.segmentIndex === 0) {
 		return {
 			range,
 			path: [name],
@@ -934,16 +1048,32 @@ function renameTarget(document, position) {
 			componentEnd: source.length,
 			name,
 			isLoop: true,
-			loopKind: loop.index === name ? 'index' : 'item'
+			loopKind: loop.index === name ? 'index' : 'item',
+			declarationStart: loop.index === name ? loop.indexStart : loop.itemStart
 		};
 	}
 
-	// Root component member reference inside a template expression.
-	const target = defs
-		.filter(item => item.path.length === 1 && item.path[0] === name && offset > item.componentStart && offset < item.componentEnd)
+	let targetPath = segment.path.slice(0, segment.segmentIndex + 1);
+	if (loop?.item === segment.path[0]) {
+		const sourcePath = loop.expression.match(/^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)$/)?.[1];
+		if (!sourcePath) return null;
+		targetPath = [...sourcePath.split('.'), ...targetPath.slice(1)];
+	}
+
+	// Component member or nested state property reference inside a template expression.
+	let target = defs
+		.filter(item => item.path.join('.') === targetPath.join('.') && offset > item.componentStart && offset < item.componentEnd)
 		.sort((a, b) => b.componentStart - a.componentStart)[0];
 
-	if (!target) return null;
+	let importedIdentity;
+	if (!target) {
+		const imported = importedComponentOptions(source, document.uri, offset, targetUri => documents.get(targetUri)?.getText())
+			.flatMap(option => option.definitions.map(item => ({ ...item, option })))
+			.find(item => item.path.join('.') === targetPath.join('.') && offset > item.option.componentStart && offset < item.option.componentEnd);
+		if (!imported) return null;
+		target = { ...imported, componentStart: imported.option.componentStart, componentEnd: imported.option.componentEnd };
+		importedIdentity = { uri: imported.option.uri, importedName: imported.option.importedName, namespace: imported.option.namespace };
+	}
 
 	return {
 		range,
@@ -951,7 +1081,8 @@ function renameTarget(document, position) {
 		componentStart: target.componentStart,
 		componentEnd: target.componentEnd,
 		name: target.name,
-		isLoop: false
+		isLoop: false,
+		...(importedIdentity ? { importedIdentity } : {})
 	};
 }
 
@@ -1003,10 +1134,22 @@ function collectRenameRanges(document, target) {
 			}
 		}
 
-		for (const match of searchValue.matchAll(/[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*/g)) {
-			const segments = match[0].split('.');
-			if (segments[0] !== target.name) continue;
-			const absStart = searchOffset + match.index;
+		for (const match of identifierPaths(searchValue)) {
+			const segments = match.text.split('.');
+			let targetSegmentIndex = target.path.length - 1;
+			const matchesPath = segments.length >= target.path.length && target.path.every((part, index) => segments[index] === part);
+			if (!matchesPath) {
+				const absPathStart = searchOffset + match.index;
+				const activeLoop = [...forScopesAt(source, absPathStart)].reverse().find(item => item.item === segments[0]);
+				const sourcePath = activeLoop?.expression.match(/^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)$/)?.[1]?.split('.');
+				if (!sourcePath) continue;
+				const mappedPath = [...sourcePath, ...segments.slice(1)];
+				if (mappedPath.length < target.path.length || !target.path.every((part, index) => mappedPath[index] === part)) continue;
+				targetSegmentIndex = target.path.length - sourcePath.length;
+				if (targetSegmentIndex < 1 || targetSegmentIndex >= segments.length) continue;
+			}
+			const segmentStart = segments.slice(0, targetSegmentIndex).reduce((length, part) => length + part.length + 1, 0);
+			const absStart = searchOffset + match.index + segmentStart;
 			add(absStart, absStart + target.name.length);
 		}
 	};
@@ -1035,13 +1178,13 @@ function collectRenameRanges(document, target) {
 					}
 				}
 
-				for (const match of value.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
-					if (match[0] !== target.name) continue;
+				for (const match of identifierPaths(value)) {
+					if (match.text.split('.')[0] !== target.name) continue;
 					const absStart = valueOffset + match.index;
 					const scopes = forScopesAt(source, absStart);
-					const inScope = scopes.some(s =>
-						(target.loopKind === 'index' ? s.index === target.name : s.item === target.name)
-					);
+					const active = [...scopes].reverse().find(s => s.item === target.name || s.index === target.name);
+					const declarationStart = active?.item === target.name ? active.itemStart : active?.indexStart;
+					const inScope = declarationStart === target.declarationStart;
 					if (inScope) add(absStart, absStart + target.name.length);
 				}
 			}
@@ -1050,7 +1193,7 @@ function collectRenameRanges(document, target) {
 		return ranges;
 	}
 
-	// Component member: declaration site(s) + every matching template root reference.
+	// Component member: declaration site(s) + each matching template path segment.
 	for (const def of componentDefinitions(source)) {
 		if (def.componentStart === target.componentStart && def.path.join('.') === target.path.join('.')) {
 			add(def.start, def.end);
@@ -1090,6 +1233,43 @@ function prepareRename(document, position) {
 }
 
 /**
+ * Returns open buffers plus JavaScript and TypeScript files in the workspace.
+ * Generated and dependency folders are skipped to keep reference operations bounded.
+ *
+ * @returns {TextDocument[]} Project documents.
+ */
+function allProjectDocuments() {
+	const result = new Map(documents.all().map(document => [document.uri, document]));
+	const skipped = new Set(['.git', 'node_modules', 'dist', 'build', 'coverage', '.vscode']);
+	const supported = /\.(?:[cm]?js|jsx|tsx?)$/i;
+	let count = 0;
+	for (const root of workspacePaths) {
+		const visit = directory => {
+			if (count >= 2500) return;
+			let entries;
+			try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch { return; }
+			for (const entry of entries) {
+				if (entry.isDirectory()) {
+					if (!skipped.has(entry.name)) visit(path.join(directory, entry.name));
+				} else if (entry.isFile() && supported.test(entry.name)) {
+					const filename = path.join(directory, entry.name);
+					const uri = pathToFileURL(filename).href;
+					if (result.has(uri)) continue;
+					try {
+						const text = fs.readFileSync(filename, 'utf8');
+						result.set(uri, TextDocument.create(uri, /\.tsx?$/.test(filename) ? 'typescript' : 'javascript', 0, text));
+						count++;
+					} catch { /* Ignore unreadable files. */ }
+				}
+				if (count >= 2500) break;
+			}
+		};
+		visit(root);
+	}
+	return [...result.values()];
+}
+
+/**
  * Finds all same-file references to the symbol under the cursor (declaration + template uses).
  *
  * @param {TextDocument} document Open document.
@@ -1099,14 +1279,35 @@ function prepareRename(document, position) {
 function references(document, position) {
 	const target = renameTarget(document, position);
 	if (!target) return null;
+	const locations = [];
+	if (!target.importedIdentity) {
+		for (const { start, end } of collectRenameRanges(document, target)) locations.push({
+			uri: document.uri,
+			range: { start: document.positionAt(start), end: document.positionAt(end) }
+		});
+		return locations.length ? locations : null;
+	}
 
-	const ranges = collectRenameRanges(document, target);
-	if (!ranges.length) return null;
-
-	return ranges.map(({ start, end }) => ({
-		uri: document.uri,
-		range: { start: document.positionAt(start), end: document.positionAt(end) }
-	}));
+	for (const candidate of allProjectDocuments()) {
+		const source = candidate.getText();
+		const templates = findTemplates(source).filter(item => item.tag === 'html');
+		for (const template of templates) {
+			const options = importedComponentOptions(source, candidate.uri, template.start, uri => documents.get(uri)?.getText());
+			for (const option of options) {
+				const identity = target.importedIdentity;
+				if (option.uri !== identity.uri || option.importedName !== identity.importedName || option.namespace !== identity.namespace) continue;
+				const externalDefinition = option.definitions.find(item => item.path.join('.') === target.path.join('.'));
+				if (!externalDefinition) continue;
+				const externalDocument = documents.get(option.uri) || TextDocument.create(option.uri, 'javascript', 0, option.source);
+				locations.push({ uri: option.uri, range: { start: externalDocument.positionAt(externalDefinition.start), end: externalDocument.positionAt(externalDefinition.end) } });
+				for (const { start, end } of collectRenameRanges(candidate, { ...target, componentStart: option.componentStart, componentEnd: option.componentEnd, importedIdentity: undefined })) {
+					locations.push({ uri: candidate.uri, range: { start: candidate.positionAt(start), end: candidate.positionAt(end) } });
+				}
+			}
+		}
+	}
+	const deduplicated = new Map(locations.map(item => [`${item.uri}:${item.range.start.line}:${item.range.start.character}:${item.range.end.line}:${item.range.end.character}`, item]));
+	return deduplicated.size ? [...deduplicated.values()] : null;
 }
 
 /**
@@ -1123,6 +1324,33 @@ function rename(document, position, newName) {
 	const target = renameTarget(document, position);
 	if (!target) return null;
 	if (newName === target.name) return { changes: { [document.uri]: [] } };
+	if (!target.isLoop) {
+		const parentPath = target.path.slice(0, -1);
+		const collision = componentDefinitions(document.getText()).some(item =>
+			item.componentStart === target.componentStart && item.name === newName &&
+			item.path.slice(0, -1).join('.') === parentPath.join('.') &&
+			item.path.join('.') !== target.path.join('.')
+		);
+		if (collision) return null;
+	}
+	if (target.importedIdentity) {
+		const refs = references(document, position);
+		if (!refs?.length) return null;
+		const parentPath = target.path.slice(0, -1).join('.');
+		for (const candidate of allProjectDocuments()) {
+			const source = candidate.getText();
+			for (const template of findTemplates(source).filter(item => item.tag === 'html')) {
+				for (const option of importedComponentOptions(source, candidate.uri, template.start, uri => documents.get(uri)?.getText())) {
+					if (option.uri !== target.importedIdentity.uri || option.importedName !== target.importedIdentity.importedName || option.namespace !== target.importedIdentity.namespace) continue;
+					if (option.definitions.some(item => item.name === newName && item.path.slice(0, -1).join('.') === parentPath && item.path.join('.') !== target.path.join('.'))) return null;
+				}
+			}
+		}
+		const changes = {};
+		for (const reference of refs) (changes[reference.uri] ||= []).push({ range: reference.range, newText: newName });
+		for (const editsForDocument of Object.values(changes)) editsForDocument.sort((left, right) => right.range.start.line - left.range.start.line || right.range.start.character - left.range.start.character);
+		return { changes };
+	}
 
 	const ranges = collectRenameRanges(document, target);
 	if (!ranges.length) return null;
@@ -1157,6 +1385,22 @@ function validate(document) {
 		declarations.push(declaration);
 		declarationsByComponent.set(declaration.componentStart, declarations);
 	}
+	const importedDeclarationKeys = new Set();
+	for (const template of findTemplates(text).filter(item => item.tag === 'html')) {
+		for (const option of importedComponentOptions(text, document.uri, template.start, uri => documents.get(uri)?.getText())) {
+			const key = `${option.componentStart}:${option.namespace}:${option.localName}`;
+			if (importedDeclarationKeys.has(key)) continue;
+			importedDeclarationKeys.add(key);
+			const declarations = declarationsByComponent.get(option.componentStart) || [];
+			for (const definition of option.definitions.filter(item => item.path.length === 1)) {
+				declarations.push({
+					name: definition.name, namespace: option.namespace, componentStart: option.componentStart,
+					start: option.bindingStart, end: option.bindingEnd
+				});
+			}
+			declarationsByComponent.set(option.componentStart, declarations);
+		}
+	}
 
 	for (const declarations of declarationsByComponent.values()) {
 		const registered = new Map();
@@ -1190,12 +1434,14 @@ function validate(document) {
 		if (template.tag !== 'html' || template.close >= text.length || text[template.close] !== '`') continue;
 		
 		const body = text.slice(template.start, template.close);
+		const declaredForms = new Map();
 		const attributePattern = /(@[\w-]+)\s*=\s*(["'])(.*?)\2/gs;
 
 		for (const attribute of body.matchAll(attributePattern)) {
 			const directive = attribute[1];
 			const value = attribute[3];
 			const valueOffset = template.start + attribute.index + attribute[0].indexOf(value);
+			const tag = openingTagAt(body, attribute.index);
 
 			const addTypeDiagnostics = found => {
 				for (const item of found) diagnostics.push({
@@ -1219,44 +1465,110 @@ function validate(document) {
 
 						continue;
 					}
+					const event = binding.text.slice(0, equals).split('.')[0];
+					const bindingStart = valueOffset + binding.start;
+					if (!events.includes(event)) diagnostics.push({
+						range: { start: document.positionAt(bindingStart), end: document.positionAt(bindingStart + event.length) },
+						severity: DiagnosticSeverity.Error, source: 'Udodi', code: 'unknown-event',
+						message: `"${event}" is not a supported DOM event.`
+					});
+					let modifierStart = event.length + 1;
+					for (const modifier of binding.text.slice(event.length, equals).split('.').slice(1)) {
+						if (!modifiers.includes(modifier)) diagnostics.push({
+							range: { start: document.positionAt(bindingStart + modifierStart), end: document.positionAt(bindingStart + modifierStart + modifier.length) },
+							severity: DiagnosticSeverity.Error, source: 'Udodi', code: 'unknown-event-modifier',
+							message: `"${modifier}" is not a supported event modifier.`
+						});
+						modifierStart += modifier.length + 1;
+					}
 
 					const eventHandler = binding.text.slice(equals + 1);
 					const handlerStart = valueOffset + binding.start + equals + 1;
-					addTypeDiagnostics(checkEventHandler(eventHandler, membersAt(text, handlerStart), handlerStart));
+					addTypeDiagnostics(checkEventHandler(eventHandler, membersAt(text, handlerStart, document.uri), handlerStart));
 				}
 
 			} else if (directive === '@submit') {
-				addTypeDiagnostics(checkEventHandler(value, membersAt(text, valueOffset), valueOffset));
+				if (tag?.name !== 'form' || !/@form\s*=/.test(tag.text)) diagnostics.push({
+					range: { start: document.positionAt(valueOffset), end: document.positionAt(valueOffset + value.length) },
+					severity: DiagnosticSeverity.Error, source: 'Udodi', code: 'submit-requires-form',
+					message: '@submit requires a <form> element with an @form directive.'
+				});
+				addTypeDiagnostics(checkEventHandler(value, membersAt(text, valueOffset, document.uri), valueOffset, false));
+
+			} else if (directive === '@form') {
+				const tokens = value.trim().split(/\s+/).filter(Boolean);
+				const validMode = tokens.length < 2 || ['sequential', 'parallel'].includes(tokens[1]);
+				const formName = tokens[0];
+				let code;
+				let message;
+				if (tag?.name !== 'form') {
+					code = 'form-on-non-form';
+					message = '@form can only be used on a <form> element.';
+				} else if (!formName || !/^[A-Za-z_$][\w$]*$/.test(formName) || tokens.length > 2 || !validMode) {
+					code = 'invalid-form-directive';
+					message = '@form expects an identifier followed by optional "sequential" or "parallel" mode.';
+				} else if (declaredForms.has(formName)) {
+					code = 'duplicate-form';
+					message = `Form "${formName}" is already declared in this template.`;
+				} else {
+					declaredForms.set(formName, valueOffset);
+				}
+				if (code) diagnostics.push({
+					range: { start: document.positionAt(valueOffset), end: document.positionAt(valueOffset + value.length) },
+					severity: DiagnosticSeverity.Error, source: 'Udodi', code, message
+				});
+
+			} else if (directive === '@trigger') {
+				const values = value.trim().split(/\s+/).filter(Boolean);
+				const invalid = values.find(item => !['live', 'lazy', 'submit'].includes(item));
+				if (invalid) diagnostics.push({
+					range: { start: document.positionAt(valueOffset + value.indexOf(invalid)), end: document.positionAt(valueOffset + value.indexOf(invalid) + invalid.length) },
+					severity: DiagnosticSeverity.Error, source: 'Udodi', code: 'unknown-trigger-mode',
+					message: `"${invalid}" is not a supported @trigger mode. Use "live", "lazy", or "submit".`
+				});
 
 			} else if (directive === '@validate') {
+				const attributeStart = attribute.index;
+				const openingTag = openingTagAt(body, attributeStart);
+				const trigger = openingTag?.text.match(/@trigger\s*=\s*(["'])(.*?)\1/s)?.[2];
+				if (trigger?.trim().split(/\s+/).includes('submit') && !insideRegisteredForm(body, attributeStart)) diagnostics.push({
+					range: { start: document.positionAt(valueOffset), end: document.positionAt(valueOffset + value.length) },
+					severity: DiagnosticSeverity.Error, source: 'Udodi', code: 'submit-trigger-requires-form',
+					message: 'The @trigger "submit" mode requires an enclosing <form> with @form.'
+				});
 				for (const expression of splitDirectiveExpressions(value)) {
 					const expressionStart = valueOffset + expression.start;
-					addTypeDiagnostics(checkExpression(expression.text, membersAt(text, expressionStart), expressionStart));
+					addTypeDiagnostics(checkExpression(expression.text, membersAt(text, expressionStart, document.uri), expressionStart));
 				}
 
 			} else if (directive === '@for') {
 				const loop = parseForAttribute(value);
 				if (loop) {
 					const expressionStart = valueOffset + value.lastIndexOf(loop.expression);
-					addTypeDiagnostics(checkExpression(loop.expression, membersAt(text, expressionStart), expressionStart, 'array'));
+					addTypeDiagnostics(checkExpression(loop.expression, membersAt(text, expressionStart, document.uri), expressionStart, 'array'));
 				}
 
 			} else if (directive === '@attr') {
 				for (const binding of value.matchAll(/(?:^|\s)([^\s=]+)=((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+))/g)) {
 					const expression = binding[2];
 					const expressionStart = valueOffset + binding.index + binding[0].lastIndexOf(expression);
-					addTypeDiagnostics(checkExpression(expression, membersAt(text, expressionStart), expressionStart));
+					addTypeDiagnostics(checkExpression(expression, membersAt(text, expressionStart, document.uri), expressionStart));
 				}
 
 			} else if (directive === '@style' || directive === '@class') {
 				for (const expression of splitDirectiveExpressions(value)) {
 					const expressionStart = valueOffset + expression.start;
-					addTypeDiagnostics(checkExpression(expression.text, membersAt(text, expressionStart), expressionStart));
+					const expected = directive === '@style' ? ['string', 'object', 'array'] : ['string', 'array'];
+					addTypeDiagnostics(checkExpression(expression.text, membersAt(text, expressionStart, document.uri), expressionStart, expected));
 				}
 
-			} else if (['@text', '@if', '@elseif', '@show', '@key', '@bind'].includes(directive)) {
+			} else if (directive === '@bind' || directive === '@key') {
+				const rule = directive.slice(1);
+				addTypeDiagnostics(checkPathExpression(value, membersAt(text, valueOffset, document.uri), valueOffset, rule));
+
+			} else if (['@text', '@if', '@elseif', '@show'].includes(directive)) {
 				const expected = ['@if', '@elseif', '@show'].includes(directive) ? 'boolean' : undefined;
-				addTypeDiagnostics(checkExpression(value, membersAt(text, valueOffset), valueOffset, expected));
+				addTypeDiagnostics(checkExpression(value, membersAt(text, valueOffset, document.uri), valueOffset, expected));
 			}
 		}
 	}
